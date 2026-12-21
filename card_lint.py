@@ -13,6 +13,7 @@ whose posts must not be carded as the primary source (trace the original instead
 If --excluded is given but unreadable or empty, lint stops (fail-closed).
 Exit codes: 0 = clean / 1 = violations / 2 = unreadable input.
 """
+import argparse
 import json
 import re
 import sys
@@ -26,9 +27,10 @@ FORBIDDEN_PHRASES = [
     "検証材料なし",
 ]
 # Display-name / profile signboards that exclude a card regardless of content.
-SIGNBOARD_PATTERNS = [r"脱サラ", r"(サイド)?FIRE"]
+# "on fire" (idiom) is not a signboard; other case variants of FIRE are.
+SIGNBOARD_PATTERNS = [re.compile(r"脱サラ"), re.compile(r"(サイド)?(?<!on )FIRE", re.IGNORECASE)]
 REQUIRED = ["postId", "postUrl", "title", "authorName", "authorHandle",
-            "postedAt", "likes", "bookmarks", "content", "merits", "demerits"]
+            "postedAt", "likes", "bookmarks", "content", "merits", "demerits", "authorProfile"]
 
 
 def load_excluded(path):
@@ -48,30 +50,32 @@ def load_cards(path):
     raise ValueError(f"{path}: no cards array")
 
 
+def is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
 def main(argv):
-    existing, files, excluded = set(), [], set()
-    likes_min, bookmarks_min = 20, 5
-    i = 0
-    while i < len(argv):
-        if argv[i] == "--existing":
-            existing = {ln.strip() for ln in Path(argv[i + 1]).read_text().splitlines() if ln.strip()}
-            i += 2
-        elif argv[i] == "--likes-min":
-            likes_min = int(argv[i + 1]); i += 2
-        elif argv[i] == "--bookmarks-min":
-            bookmarks_min = int(argv[i + 1]); i += 2
-        elif argv[i] == "--excluded":
-            try:
-                excluded = load_excluded(argv[i + 1])
-            except Exception as e:
-                print(f"NG excluded list unreadable, stopping: {e}", file=sys.stderr)
-                return 2
-            i += 2
-        else:
-            files.append(argv[i]); i += 1
-    if not files:
-        print("usage: card_lint.py batch.json [...] [--existing ids.txt]", file=sys.stderr)
-        return 2
+    ap = argparse.ArgumentParser(description="Card lint for a Muse adoption-window space.")
+    ap.add_argument("files", nargs="+", help="batch JSON file(s)")
+    ap.add_argument("--existing", help="file of already-carded postIds, one per line")
+    ap.add_argument("--likes-min", type=int, default=20)
+    ap.add_argument("--bookmarks-min", type=int, default=5)
+    ap.add_argument("--excluded", help="file of excluded @handles, one per line")
+    args = ap.parse_args(argv)
+    files, likes_min, bookmarks_min = args.files, args.likes_min, args.bookmarks_min
+    existing, excluded = set(), set()
+    if args.existing:
+        try:
+            existing = {ln.strip() for ln in Path(args.existing).read_text(encoding="utf-8").splitlines() if ln.strip()}
+        except Exception as e:
+            print(f"NG existing list unreadable, stopping: {e}", file=sys.stderr)
+            return 2
+    if args.excluded:
+        try:
+            excluded = load_excluded(args.excluded)
+        except Exception as e:
+            print(f"NG excluded list unreadable, stopping: {e}", file=sys.stderr)
+            return 2
 
     problems, seen, total = [], {}, 0
     for f in files:
@@ -100,13 +104,15 @@ def main(argv):
                 problems.append(f"{label}: postUrl handle != authorHandle: {url}")
             if handle.lower() in excluded:
                 problems.append(f"{label}: excluded primary author (card the original or drop)")
-            if isinstance(c.get("likes"), (int, float)) and c["likes"] < likes_min:
-                problems.append(f"{label}: likes {c['likes']} < {likes_min}")
-            if isinstance(c.get("bookmarks"), (int, float)) and c["bookmarks"] < bookmarks_min:
-                problems.append(f"{label}: bookmarks {c['bookmarks']} < {bookmarks_min}")
+            for field, minimum in (("likes", likes_min), ("bookmarks", bookmarks_min)):
+                v = c.get(field)
+                if not is_number(v):
+                    problems.append(f"{label}: {field} is not a number: {v!r}")
+                elif v < minimum:
+                    problems.append(f"{label}: {field} {v} < {minimum}")
             for field in ("authorName", "authorProfile"):
                 v = str(c.get(field, ""))
-                if any(re.search(p, v) for p in SIGNBOARD_PATTERNS):
+                if any(p.search(v) for p in SIGNBOARD_PATTERNS):
                     problems.append(f"{label}: {field} carries an excluded signboard")
             for field in ("content", "merits", "demerits"):
                 v = str(c.get(field, ""))
